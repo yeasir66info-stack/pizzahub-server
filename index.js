@@ -1,6 +1,7 @@
 import express from "express";
 import cors from "cors";
 import jwt from "jsonwebtoken";
+import Stripe from "stripe";
 import "dotenv/config";
 import { MongoClient, ObjectId } from "mongodb";
 
@@ -30,6 +31,10 @@ app.use(
   })
 );
 app.use(express.json());
+
+const stripe = process.env.STRIPE_SECRET_KEY
+  ? new Stripe(process.env.STRIPE_SECRET_KEY)
+  : null;
 
 const uri = process.env.MONGODB_URI;
 const client = uri ? new MongoClient(uri, { maxPoolSize: 10 }) : null;
@@ -140,7 +145,6 @@ app.get("/", (req, res) => {
   res.send("PizzaHub Server is running.");
 });
 
-// Public aggregated summary across the 4 collections (no sensitive user/order/payment records)
 app.get("/api/home-summary", async (req, res) => {
   try {
     const [
@@ -168,7 +172,6 @@ app.get("/api/home-summary", async (req, res) => {
   }
 });
 
-// Issue JWT and upsert user profile (never allow public admin registration)
 app.post("/api/auth/token", async (req, res) => {
   try {
     const {
@@ -230,17 +233,26 @@ app.post("/api/auth/token", async (req, res) => {
       { upsert: true }
     );
 
+    const savedUser = await usersCollection.findOne({ email: normalizedEmail });
+
     const token = jwt.sign(
-      { email: normalizedEmail, name: displayName, role: assignedRole },
+      {
+        id: savedUser?._id?.toString() || "",
+        email: normalizedEmail,
+        name: displayName,
+        role: assignedRole,
+      },
       jwtSecret,
       { expiresIn: "7d" }
     );
 
     res.json({
       token,
+      id: savedUser?._id?.toString() || "",
       role: assignedRole,
       name: displayName,
       image: profileImage,
+      subscriptionPlan: savedUser?.subscriptionPlan || "free",
     });
   } catch (err) {
     console.error("Auth token error:", err);
@@ -480,6 +492,7 @@ app.post(
         deliveryAddress: trimmedAddress,
         message: String(message || "").trim(),
         status: "pending",
+        paymentStatus: "unpaid",
         createdAt: new Date(),
       };
 
@@ -510,7 +523,6 @@ app.get("/api/my-orders", verifyToken, attachDbUser, async (req, res) => {
   }
 });
 
-// ==================== PROFILE ROUTES ====================
 app.get("/api/profile", verifyToken, attachDbUser, async (req, res) => {
   const {
     _id,
@@ -574,7 +586,6 @@ app.patch("/api/profile", verifyToken, attachDbUser, async (req, res) => {
   }
 });
 
-// ==================== CUSTOMER ORDER CANCEL ====================
 app.patch(
   "/api/orders/:id/cancel",
   verifyToken,
@@ -615,7 +626,6 @@ app.patch(
   }
 );
 
-// ==================== VENDOR ROUTES ====================
 app.get(
   "/api/vendor/menu",
   verifyToken,
@@ -794,7 +804,190 @@ app.patch(
   }
 );
 
-// ==================== ADMIN ROUTES ====================
+app.post("/payments/checkout-verify", verifyToken, async (req, res) => {
+  try {
+    if (!stripe) {
+      return res
+        .status(500)
+        .json({ success: false, message: "Stripe is not configured on server." });
+    }
+
+    const { sessionId } = req.body;
+    if (!sessionId) {
+      return res
+        .status(400)
+        .json({ success: false, message: "Session ID is required." });
+    }
+
+    const session = await stripe.checkout.sessions.retrieve(sessionId);
+    const { status, payment_status, customer_email, metadata, subscription } =
+      session;
+
+    if (status !== "complete" || payment_status !== "paid") {
+      return res
+        .status(400)
+        .json({ success: false, message: "Payment verification failed." });
+    }
+
+    const existingTx = await transactionsCollection.findOne({ sessionId });
+    if (existingTx) {
+      return res.json({
+        success: true,
+        alreadyVerified: true,
+        message: "Payment already verified.",
+      });
+    }
+
+    const targetEmail = String(
+      req.user?.email || customer_email || metadata?.email || ""
+    )
+      .trim()
+      .toLowerCase();
+
+    const txDoc = {
+      sessionId,
+      subscriptionId:
+        typeof subscription === "string"
+          ? subscription
+          : subscription?.id || null,
+      email: targetEmail,
+      userId: metadata?.userId || req.user?.id || null,
+      plan: "premium",
+      status: payment_status,
+      createdAt: new Date(),
+    };
+
+    const txResult = await transactionsCollection.insertOne(txDoc);
+
+    const userFilter =
+      metadata?.userId && ObjectId.isValid(metadata.userId)
+        ? { _id: new ObjectId(metadata.userId) }
+        : { email: targetEmail };
+
+    const expiresAt = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000);
+
+    const userUpdateResult = await usersCollection.updateOne(userFilter, {
+      $set: {
+        subscriptionPlan: "premium",
+        subscriptionExpiresAt: expiresAt,
+        premium: true,
+        updatedAt: new Date(),
+      },
+    });
+
+    return res.json({
+      success: true,
+      transactionId: txResult.insertedId,
+      userUpdateResult,
+    });
+  } catch (err) {
+    console.error("Checkout verify error:", err);
+    return res
+      .status(500)
+      .json({ success: false, message: "Failed to verify payment." });
+  }
+});
+
+app.post("/payments/order-verify", verifyToken, async (req, res) => {
+  try {
+    if (!stripe) {
+      return res
+        .status(500)
+        .json({ success: false, message: "Stripe is not configured on server." });
+    }
+
+    const { sessionId, orderId } = req.body;
+    if (!sessionId) {
+      return res
+        .status(400)
+        .json({ success: false, message: "Session ID is required." });
+    }
+
+    const session = await stripe.checkout.sessions.retrieve(sessionId);
+    const { status, payment_status, metadata, payment_intent } = session;
+
+    if (status !== "complete" || payment_status !== "paid") {
+      return res
+        .status(400)
+        .json({ success: false, message: "Order payment verification failed." });
+    }
+
+    const existingTx = await transactionsCollection.findOne({ sessionId });
+    if (existingTx) {
+      return res.json({
+        success: true,
+        alreadyVerified: true,
+        message: "Order payment already verified.",
+      });
+    }
+
+    const targetOrderId = orderId || metadata?.orderId;
+    if (!targetOrderId || !ObjectId.isValid(targetOrderId)) {
+      return res
+        .status(400)
+        .json({ success: false, message: "Valid orderId is required." });
+    }
+
+    const orderDoc = await ordersCollection.findOne({
+      _id: new ObjectId(targetOrderId),
+    });
+    if (!orderDoc) {
+      return res
+        .status(404)
+        .json({ success: false, message: "Order not found." });
+    }
+
+    const requesterEmail = String(req.user?.email || "").toLowerCase();
+    const isOwner =
+      orderDoc.customerEmail?.toLowerCase() === requesterEmail ||
+      (req.user?.id && orderDoc.customerId === req.user.id);
+    if (!isOwner && req.user?.role !== "admin") {
+      return res
+        .status(403)
+        .json({ success: false, message: "Forbidden order access." });
+    }
+
+    const txDoc = {
+      sessionId,
+      paymentIntentId:
+        typeof payment_intent === "string"
+          ? payment_intent
+          : payment_intent?.id || null,
+      type: "order",
+      orderId: targetOrderId,
+      email: requesterEmail || String(metadata?.email || "").toLowerCase(),
+      amountTotal: session.amount_total ? session.amount_total / 100 : null,
+      currency: session.currency || "usd",
+      status: payment_status,
+      createdAt: new Date(),
+    };
+
+    const txResult = await transactionsCollection.insertOne(txDoc);
+
+    const orderUpdateResult = await ordersCollection.updateOne(
+      { _id: new ObjectId(targetOrderId) },
+      {
+        $set: {
+          paymentStatus: "paid",
+          paidAt: new Date(),
+          stripeSessionId: sessionId,
+        },
+      }
+    );
+
+    return res.json({
+      success: true,
+      transactionId: txResult.insertedId,
+      orderUpdateResult,
+    });
+  } catch (err) {
+    console.error("Order verify error:", err);
+    return res
+      .status(500)
+      .json({ success: false, message: "Failed to verify order payment." });
+  }
+});
+
 app.get(
   "/api/admin/users",
   verifyToken,
